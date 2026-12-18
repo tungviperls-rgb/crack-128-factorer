@@ -5,21 +5,27 @@
 # Crack 128 Big Numbers: Fastest Python Factorer
 
 Factors up to 128 integers below 2^62 into sorted prime factors, as fast as
-pure Python 3.13 stdlib allows.
+pure Python stdlib allows. This v2 cuts the fixed overhead on prime-heavy
+inputs and factors hard composites in parallel batches.
 
 Algorithm:
-- Sieve of Eratosthenes to 100,000, then strip small factors in bulk with
-  `math.gcd` against primorial chunks (products of ~128 primes at a time),
-  so the small-factor search runs mostly in C.
-- Deterministic Miller-Rabin for < 2^64 (known 7-base set) to certify
-  primes, with small bases tested first.
-- Square/cube checks and a short Fermat probe for close factor pairs.
-- Pollard-Brent rho for the hard composites. When many hard numbers are
-  present they are factored simultaneously modulo the product of the whole
-  batch: one big-integer step advances the rho sequence for every number
-  at once (CRT), and a periodic batch gcd extracts whichever factors have
-  collided. Solved numbers are divided out of the batch modulus and the
-  rest keep going.
+- Strip factors of two with a bit trick, then a single `math.gcd` against
+  the primorial 2·3·…·47 detects any small factor up to 47.
+- Numbers coprime to that primorial go straight to deterministic
+  Miller-Rabin (5 prime bases below 2152302898747, the known 7-base set
+  below 2^64 otherwise) — no sieve and no trial division before the
+  primality proof, so a batch of large primes costs little more than the
+  Miller-Rabin tests themselves.
+- Only composites get trial division, by the odd primes up to 1000.
+- Square/cube checks and a short Fermat probe (length scaled to the size
+  of the number) split close factor pairs before rho.
+- Pollard-Brent rho for the hard composites. When several hard numbers
+  are present they are factored simultaneously in groups of up to six
+  modulo the product of the group: one big-integer step advances the rho
+  sequence for every member at once, a periodic batch gcd extracts
+  whichever factors have collided, and solved members are divided out of
+  the modulus so the rest continue on a smaller one. Members the batch
+  cannot isolate fall back to single-modulus rho.
 
 ## Run it
 
