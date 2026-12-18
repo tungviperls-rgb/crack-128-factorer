@@ -1,41 +1,22 @@
 #!/usr/bin/env python3
 """Factor up to 128 integers (< 2**62) into sorted prime factors.
 
-Pipeline, ordered so prime-heavy inputs pay almost nothing beyond the
-primality proof itself:
+Pipeline: strip small factors with primorial gcds (deeper, to
+10000, in one batch gcd when many inputs are mid-sized); exact
+primality below 2**64 (deterministic Miller-Rabin tiers, then
+Baillie-PSW); hard composites split in balanced CRT batches of
+up to six via a cube/Fermat probe, Pollard p-1 (stage 1 on
+subgroups of at most three, residues recombined with CRT, stage 2
+walking prime gaps), and Brent Pollard rho with batch gcd.
 
-  1. Strip prime factors <= 1000 with one gcd against their primorial
-     per number.  A remaining piece <= 10**6 is then prime outright.
-  2. Primality is exact below 2**64: deterministic Miller-Rabin with
-     the smallest proven base set for the size below 5.6e13, and the
-     Baillie-PSW test above it (strong Miller-Rabin base 2 plus a
-     strong Lucas test with Selfridge parameters, evaluated with a
-     V-only Lucas chain; no counterexample exists below 2**64).
-  3. Hard composites are split in balanced CRT batches of up to six
-     numbers (moduli multiplied together, so one Python-level loop
-     advances several numbers at once; batch sizes differ by at most
-     one, so no batch degenerates to a single slow modulus):
-       - a short Fermat probe for close factor pairs, plus a cube
-         check for prime cubes;
-       - Pollard's p-1 method, bounds scaled to the batch size.
-         Stage 1 applies the lcm exponent in checkpoint ratios with
-         a gcd after each checkpoint, so solved members leave the
-         modulus early; stage 2 walks the primes in (B1, B2] via
-         prime gaps with a batch gcd every 64 primes;
-       - Brent's Pollard rho with a batch gcd every 128 steps.
-     Solved members are divided out of the batch modulus as soon as
-     they are found, and pieces are reclassified until every piece
-     is prime.
-
-Reads /input/<id>.in -> /output/<id>.out for every input file; with
-no /input/*.in present, falls back to stdin -> stdout.  The first
-integer is the count N, followed by N integers; each output line
-lists the prime factors in ascending order, space-separated.
+Reads /input/<id>.in -> /output/<id>.out for every input file;
+with no /input/*.in present, falls back to stdin -> stdout.  The
+first integer is the count N, followed by N integers; each output
+line lists the prime factors in ascending order, space-separated.
 """
 
 import os
 import sys
-from itertools import compress
 from math import gcd, isqrt, prod
 
 
@@ -48,7 +29,7 @@ def _primes_upto(limit):
         if sieve[i // 2]:
             start = i * i // 2
             sieve[start:size:i] = b"\x00" * ((size - 1 - start) // i + 1)
-    return [2] + list(compress(range(3, limit + 1, 2), sieve[1:]))
+    return [2] + [i for i in range(3, limit + 1, 2) if sieve[i // 2]]
 
 
 _SMALL_PRIMES = _primes_upto(1000)
@@ -67,168 +48,134 @@ _MR_TIERS = (
 # Rho is already cheap when the smallest factor must be small, so
 # batches below 40 bits skip p-1 entirely, and medium batches get
 # narrower bounds instead of paying a full stage-2 walk per batch.
-_PM1_BOUNDS = ((56, 2000, 40000), (48, 1000, 20000), (40, 500, 8000))
+_PM1_BOUNDS = ((56, 3000, 100000), (48, 1000, 20000), (40, 500, 8000))
 _GROUP = 6
 _RHO_BATCH = 128
-_FERMAT_STEPS = 48
+_FERMAT_STEPS = 24
 
-# Lazily built p-1 data, cached across batches:
-#   B1 -> tuple of stage-1 checkpoint exponent ratios
-#   (B1, B2) -> (first prime > B1, gaps between consecutive primes)
-_pm1_ratios_cache = {}
-_stage2_cache = {}
-
-# Tuned bounds for large batches: B1 = 3000, B2 = 100000 captures
-# materially more semiprimes before rho than 2000/40000 (measured
-# across several 128-semiprime and hidden-typical sets), and the
-# stage data for those bounds is hardcoded below in compressed form
-# so no sieve runs at startup: the stage-1 checkpoint ratios as hex
-# integers, and the stage-2 prime gaps as bytes of gap // 2 + 35.
-_PM1_BOUNDS = ((56, 3000, 100000), (48, 1000, 20000), (40, 500, 8000))
-_pm1_ratios_cache[3000] = (
-    0xd474c2d4b7330cfeb00f3a1574d81ab823102ec91693c48d9845eb359c0da8609477df49598d1d838c8bb315a5add55bb193f4f790e6ec892e4779986fefd0b8ce5273a38952ee050f1dc5dda487cf80484dd0af21644a26fd100,
-    0x48487fe8a3201ea3f39f737ad7b477397ce555539ec16d23e39319aff02d6d2b8d5db0baf5a9dd3ea2d5e8b6c5b205c33e451150a62c9d412b9b196f4eb6a704b34073af75aa7884521d2afb45860dc2775ef4d6473bbc0d25a,
-    0xb260c7d25a38a59a26c2f0ba2f50e4514b1a74b31db385b2a4154b3d95d4ea24683389c69f5db5acece769b1067a7238b98f857b21927ae9d42bedc55bfd5ae3650f44fb72d99160a8d06e443c747a342d0a9aff32086cadc11a3c41b6f576a10c2422737844dfc1f535cef92dda68f6923c57b4a1619d328efb8e4e5eb165a1d88a1f79b76c65813f3da06e1b45997606d585589a195684573d4c14c34be741a933a7cb467ac720a5337a19a1de461b922acf72,
-    0x1369c6ac3c26cf67c6ee26a8b97990786daed146fa2646df20e18e1196234a2e420b5a0eb763c357a72c9e6b54124e941080cdd124ba8cfc9f16f05e786929cf9fa0f021ba6284ef05c57173aec66c6168be415a8939e18e9b21d3078bd0a714a98cb908995e527f52c18bb647700a70194c08154f22003550b9c905c699fa6672581473b03d90b09af5db76d0e31ffc8f7ce916a7e0d2077336845397accfa02f76cb5f10ad73a77daa8c7a3987526ca45514818032,
+# Compressed p-1 stage data, decoded lazily on first use so that
+# prime-only inputs never pay for it: the prime gaps between
+# consecutive primes in (500, 100000] as bytes of gap // 2 + 35
+# (9496 bytes; the stage-2 walk for each bound pair is a slice of
+# it), followed by the four stage-1 checkpoint ratios for B1 = 3000
+# (checkpoints 500, 1000, 2000, 3000; the ratios multiply to
+# lcm(1..3000), and smaller B1 values reuse prefixes) as big-endian
+# bytes of lengths 91, 90, 180, 182.
+_STAGE_BLOB = (
+    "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"
+    "hXJuO+36i/YKW2qxyik5pww0GNK3LJYuXy4ISKqHb2OzUwyvPjCLljIHDNgiC4AnIrk/eE46Vf0i0P5JiMq3ODDJo8/ttAUKxDug"
+    "NxOnrvCLQ6ZxTeXLKxyFzHTVwjOxVWNS82lcjmXWW44BmcvFqWvLaUPiDj5+VmqwNbrfLscutLPN9zi2OAsdgscu4JiBVBjS2srA"
+    "8IsTtOhBmVKdE/7PygS5Ari4jUhaRX0u5n6HcycOc+BjHx4lNR2CfxkVyhMniWNel2+pzHwoI3lBAO0l9fdKPJ/TdiCM1kQ4ZMUJ"
+    "v3CvYs+cy+v+K3x7JvXg1W6Vb2h4tIrv7EBpRnBHzgvAxIqxEuchPl/jaN6+yxwgfdiIiN4R7hY2t2qgJ/Mgowl1Pvjbwgbi5iEd"
+    "/DqSLPbgk3iOMHxYIglI1U+fevpw2t7Zfd96yn/dcvaLr/zbP50/9bG3XbjrRV/Yf+4dv/bRh9/wk6e+7jvX/8UDn9/+5N3zPXu+"
+    "fNbdR5/w0iueefEnr3vkj294w49+ePg1/9rs3L5+/OoZ//GlVzz8otf+z9P2f/mw/zzq5L/+gwee8rT9b/zRm6efePSEHd9d3/aa"
+    "U/e+4zNnnbXjsaMePH7H/MYfP/WfH/z7z33x8PfveednHx3Ovfqilx/z64tHXnbkYa/61EPPvvP2t3/nW797yWnLQ3Z+d8+BP3vh"
+    "sQ++/0PnnPel5o++/eLf2nv3Rx/c88HzPvHgnu133xj+8fG78hmPvOy057z6jp+/46oPvuvI03Zf/9Cj1QWLN9170yv+7tbHvnHh"
+    "7c/Yd+n2nW+56jXHXrfvmw/1//bxl/9wz9fP/5mTv3/pF9523nvuv/jkXa/etxwOu/HH06EX3XbPc3ad9OEnLrvlp6rn77385K/c"
+    "88TqM/87PHzBf1+36+wP3fLKd07Xfv/al5x7+/m3fP7Nz7viIxedf+UJu2+++LkvvOGyZ3zuqnNuPPpX95+9+/QjPnbaN0567+LA"
+    "p0/Z94lj3r3Yd/Qt/3LKc6/r7rv05y6899Zd4b7fufffw3vuvOKtl//++x445XvhlK8c87Vrf/btv/BL4wsO3/PMj/zmx84+kP7q"
+    "937l2S/582e9/p8eqO665gc3HfX4uZdfGO+76ebHj73rVfu//fSP/+He99170Ssv+IeT9rxpx9eu/ctjP3vI1fcfOOK919x56A3n"
+    "nvknZ95z9YdPveSwS44+/dAjX/r8p6zOuPNTT7/3hu/99qXnHLH3A7vf+oEbn/jiZfd//Xk/eMtrv3nUga8+eMjerf2//I5b77s5"
+    "X/bp33jWbXsPvO5vrtm3441nXvSus4648vXT/wFMEt0h"
 )
-_STAGE2_GAPS_3000_100000 = (
-    b"('%*%')&)%&-($+0%$)&%)&'%'.$%$)1$&&&%&$)%)$($+$+&-+'%$%$.')&($%&$&($)($(*&%&'&&+)$%*&%'('&&.&$(*%&,$"
-    b"(*%$(*%',%&$%&$)%-.)$%&&$&.$&+&)$&)+$%&*%$,/(&$($($(&$($(&'2($('&(,&))$,&%&&,$(*&%$%/$)&+'&&,+$%&$&&"
-    b"(&)),$&%,'/%$%&$)%*2(&)*&()$%&'&($%*&&%&$($+)',%&)$&&&1&*%'('),%$%/)&$+&&*(*%2&&&'&%$)&%$&.&$%,$%)$&"
-    b"%0&&%'(3+$&%$%$(*&%'(&-%$&2%'(&&'&)%&$&%&$($+&-%)*1&-%,'&%&*&&($()'($(')(/$%'&%',(&&$&()$(&&&'&(&$&&"
-    b"&('/&.$,%'(2',%$(&$&%,'),+&$)&($($&(*%/$+$($(-%$%'+&&$)+'%&2$($&%&&'&%)&')%*)(/&)&$.',(&*%$&('&%&2*("
-    b"$)($+$,/,&+,&$,%&$('(&&'%&$($)%&&$)%*,%&-%'&%'%*&%*)%$2%/&&))*&%$%,&)'&%)$)2+$&.*&()&$%'(&&/*&%'),($"
-    b"($%&-&%*%$%*&)/(&'($2%&$)%*&4)'&($%-('+$(*%$)&+&'%'%&'&&)&%&&',%-%)$(&$()$%-&2&%'()&$1$&%$+)$&('/)&,"
-    b"&%*&%)'&)%&)&)$+-%$(,'%*%$&.&*&&(&$($%$.$%&&)&*()&'%5*)&%&$)&)+$('.$)&%&,$)&%)'&)%&)&$))%*&+&$(',&4$"
-    b"1$.&$()$&%'.&$('%&'%),)-%&&'%$+)$('($%&*).'1$%-%$%*()$)+$1'.'%&&*%')&&%-%,$)&%&*,('(3&(&&$&+&$)&1$('"
-    b"+&'&(/-($($)%&-%$),($($%-+0%'&%)&'))&%'.$+*(&))*&%-%)&$&&+'.$1'&%-%)/-%'($+$))4$%&)&&'&%$&/%-(&&*%&&"
-    b"$)&($(&-%0%$&.$/%&$%&/&'%$4&'+)$($(&'%').&*%0%$)('%')%*&+&'%&&'&()$&&+'&&)($&,%&&&),'&(',%*&,('()$&)"
-    b")5%&'%&$%,)&'&&%,$%$/%&&*2&%&)&-%'%'&&%2$()'('/&)%*%&$1*+$)&%-(&&&'()*(*+*(*&+&'&+-($&%$%)$($&.&$%,'"
-    b"('.$(,*%$%,$%&'($2%2$($,%,&*($%-5&%&*%-(*.&$2)(,$%*&.,$)&%'%'&($),(*+*%&&$&%$1$1&$%&*%)*+*%&'&%&&&'%"
-    b"'%*+'&%)'+$('%&0&('%&)*2%*.')%&'(&*(&$())*&&,(&',%&$&($('&&($,($)%&'()*)%'(&&-%*+*('()$,&)()$%$)&%'%"
-    b"9%$%$()&&*%&&&'&5,%&$)&&&%*.)$,(&0/%$%$%*%&&'+)$8%$%/&&$,%*&1,*&()$&)2&%&&*%$/%&&0(,&'&&2%))$+$&%),$"
-    b"&%0)&)%//)&$)1'%&)$,&%&&-+$&&,(&$%'&&/+&'(&*.'+&$)%$.',4$&,%&&'(',&%$%'+$))&,%&&&$&)(-),%&$+$(*%2$()"
-    b"$/&+'($).&$+-($)),()&$($&(,$)&%&$/1$%$($+)'.$&%$(&-)(')&&&%,$%),$)&%$+))*%',%)*&&%'&%-)(*%$+$)2%&/-/"
-    b"(')()&))&'+*&%&5-(2)$%$1)*&.'%,&*,%&$&4,$+&,$/%$&)&)('&+)'(*7&$&%)*%$%$%'&(&&$&&&)&/($(&)&&*&&=-&($("
-    b"'())$&%*+')&.$('&.$.&'())$(&)$%*($&,%)',)&&%&&*%$))%&,,)$+)',(0%&'&&%$(-%&'%-($4$%/$))(&$)2&)+)$.,)*"
-    b"($))%$%&)$+,$7'+&'($%,'(')%,$,($%$%'1$&.)&*,%&'&&('%$,(&-.'&2%$%,&2$%'&%&)*4*&%$&%*%$&1$%&'($($($%2$"
-    b"))(,)*($)&(&*)%*%,$('%'(),,'&,+*&&(*%&$))%&&)$+$)&%*&%$),%5,))$%$%')%5&,$)(&)/'&&+)$,(-($&,%$7&$+$%'"
-    b",()&$('%&)$(,'&%-%&5&$(&/&*+&,$(-('&%&$($)%$%'(&),*)+'&+'%$&,/,()$%*(&&&,)$1,*+)*/).&$('%$%*)&%&*%$%"
-    b"2&$&($2.$%&'&&+))&'%$/)%&'&&($&)1*&%)'&)%&*&)(&&'&&%$%')%*,($+&-&('%25)'.)$&)+&&$,%0%',('(&*%-.,)'1)"
-    b"&&'&)/+*%*)&()-&%',),($%-(*%&$(/,$%-+*(*&%&-&(&$)&2('&%&'7$%$),%&'(&,,$)+'&%&&$=*%-+$%&)$&))&%*(&&*("
-    b"*+'&)%'.&$,.&$,&+*(&)$&%',)+$%*%'))2+'%$&.)'(&&&*&,()$($%0%)'%,'(*+&&'(&'&)(-('%)0,%),&2&'&.)$%&&$($"
-    b"%&&$&.,&,)')&()$+$($(,&-%$&.&&,&*)+$&&%*)%$,+5)&*1$)&)&%$+2'/&2($,%&)'.$&.,$($(2$1&*+&-+$&%3%$%&$)%&"
-    b"&)$&%&'&%-%3('+$.$%&'&+*%,'%-&))&($($)1),$,('(;$%&'($(2$5&(&$,%&'+*+&*%-%&$()$&)&&%)$&%)&'%$&,(&')&."
-    b"$&),%*&%-&+'%'.')&&+),2'%$%&0%*/.&$&(&*&&)(&$)()',,(&'+&&'+-%$($()&'&(-(,0%&2$%'&)),%'.&$)4&,)&$1*+*"
-    b"%*)%&&$5%&-)/&.$+,)),$&&&%&*%$.')&(&'),)&($.*&&%,&-.$)/%,,$.$%)')(*%$,+6&&&)(&)'&%&*2&('.&')($($&($("
-    b"),-&%'.&&2&*&))&($(2$+'%$&,%$&%0%'&($%&'%&2)$&&%-.'%$%G'%'.$%*($%-&(,&-+&'&%-).$%$)(,$.&,2$(*('+<&('"
-    b"()&,$.&$%&'&&(,$.$+*(&$)(-%*&%5$%&)$%*)&%&$&%-($(&)$/))&&%/$%/$&%&'+&$()*&4&*&%$2.'%&'%$1$&%0,.$&+&$"
-    b"+)$)%&&*(&')%,$('+&&2$(,$('%')/7$)(&)$)%$%&,*)&%*2%'('&(,'%*+&'%&$($)%$%&'%&3/(',($&($%,&)$+$.&&',%,"
-    b")'&%-&2.)$&,%B%$)&($))1$%*.&$&&(*%$(&'(*(&$).,'(,)$)%)$($&,&&4&$)%&,,$+&&'&(,'('($%,0).$%$.&&*+&-()$"
-    b",8%/$&()$&('%&))'%&)2-&/&()$(-&&%)*(,)'&)%*($)2+$)&%$%&0%,$%&*>&=$+&&)0%$&.&$))&(,$))(,)&'&(&'%$%-/&"
-    b"&(*($.&*(0%,'))()&'+&'&&.$(-(&9,&($%&*%0%$)('%')%)'.'&(,&&'&)%',()&)$&%$+))*(*&()$)&%&$)%0&,&(&$,('%"
-    b"0(-&+-)('($+&-(-%2$%'+$,%$&(,)*,&+-&%'&%&)'($)&%$&($+)*(&'&1$&,24$+)$,+&'('('(9&&%-%$%*1'&+*2&2%*(&&"
-    b"'%,)&$.)'&)%*%&$%,-&+6+$%&$78*%&$/(&$,()$+$&+&'%$(&'($,+'),)&)(&&,)*%$(-&)&+0%,$%3('&%&&*&,%$,('('($"
-    b"%&$(8')%&,$+'%$(*)(-%'(6%&$(-()&)0)%'1'%'/&('&+)'()'.&$($&(&&'&%*1'+,'%&-%,&$//&&))%$.$(&')%-,&%)/&&"
-    b">'&%05%$%0))%&&')($)+,&'&),($>%$(2)'%'+*)&%&)&$%*)%*&/&&())-,&&+'%&-%3%*($&)+$%&)$('&%$(*&&),4'(&/&$"
-    b"()$2(*))+&&$,%&2*%&&$&%&*&%'()&3('.$(&/'%2&$)+'&%&'+*&&%$()$+*%$%-,($(&)2',)($&&%))$%),/$(&'+'&)(*&)"
-    b"&&%$/%&'&%$%&*%'(//)$&).2$&,(&&'%$&('(&'+&*&%/'($)&%5$.&'&('&)(*(&,)$)%0(*+,',))&+*/()'.&$(A&$%'+*(&"
-    b"/&),/$2%$)&($%*&+$('.-&%3&,%$%$%'=*.$.-('($&%*%&-%&$))&)+$)('%&$1)'()$%*1'&%$%&$)@&*($&13%2'&%&))$%&"
-    b"&*+'2%$('&%&0%)$(,)),$%)')(-%'+)'&+'()*&%')%-&7'+&5$&%&$.,$(&5*)%,'%*($('%$,+)*(*&&8(&&-(')%),$(*,(,"
-    b"'&%*&(2*&&%)6%$%&')(&,&<&%&)'(3&.$(),$&%2'&&,($%)-('/($&.&$,()$2,)1$&%&*&)('%)0('&+$(,*&%&*+$&%)-%-%"
-    b"&)$5%&$($.'&()),*/5%-/(&$1&,'%&'&%$)1,*+*,('&%&&'.)$(,&$,($)(,3&%&&'&&(-&)('(*&(*%$.,$($%-%$4$)&($(,"
-    b"&*)).'&+&'%)&'%5&&-/&),($(0&+'&%/,'))(,)$/%),)*($%/)*(&$&%&0%&&$.',%,'%/$))%$=$,&%&)$&)('%$/($($)&,7"
-    b"&-+$)&()$%&*)).&'%$+,)$&+&$&%)2'+$,(/$&/%$.$+$&)%,'%*%,/&$&($(6&(*&&/%$)+*+)$&(0%$)&%)')(,&*1$&($%*4"
-    b"$&.$(*%$+'(&'('%&$+&&,2*&%2$(*%-('%',%*&%/&&,,$5&(*)%&$2&%$&1-%-)/+,)*&%)3)&('(&,$+*&.&)$,%'2)%)$(6."
-    b"$%*&)/%$%*)($+&-%-.)$%$)./&&$&%&$())&$&+'&%,))*%)&'&,&()*&%'.&$1,$,(&*($(*&($.&'&+)'.$%*,)&/&($).,&-"
-    b"&(*%$&).*)%&'.$()'7$&('%8-%3)(&))$('&%'%0,%'1&,&)$(&&*()*/&%-.$,%&)$+,*&&%&',%*2%,'($%')%),$)($+'%2$"
-    b"&1$($,(*%0&,%-&%',%)0/%-.$,.$%)$&&&%&*%/)&,$)1*%&'.&),'%-&%&$,&%))'1&'($/)(/'(-)&))%*)/4,'(&,'%'+*&%"
-    b"&/$&%&$+&&-/%$%*%,$&)%*%$,+&&$+-&&2%'&/+&&')2%,,'%0($.'(*&%,')1$&%)&/&'(-+'2&&%$(*&(3.,$%$%'.',)1$+)"
-    b",*(,)&3(*&($($&.$%&'(&*&%)2/&&'&%$%&'&&.,'%$,&%$+,-(&&2$)1&&&$)(',,%',($1$(*%$2).0('&('+*&&(*&%$()$&"
-    b"('%$(0.&$),%0%'(&*($,&(-&&%/$%'&+*+,$%)$($&)(&&-&%&6%&)*%)'())'%&*(&)$(,$,('($)%*1$+$,&(&'+*2(-&(/$1"
-    b"$)+&'5%'%*)(')%&'%&*.'&%$(&-('&&.,$+&-%0%*.*%)&'%&&0($,,%$+$,%&'%&)$&&16%'+0%$()$('&()$($/%20&&,&&.$"
-    b"(,0%,'&&)+&'+&'+$8@'%&$%'+&-%))&)$($&.$(&'&(*&&%,'('+*($($)&%-('='(&$('(&&'($.$%&*%$/)%0,%&*2&%&$.'%"
-    b"&$.&'+&*%&,')&)/2+'4'.&*(,*%)'%5&&$($%-&&()&$7'&1&$),%/*&&(-(*+*+&'5%))&)<)&%&&'&($($,(*+'&%-%$(&*,("
-    b"6(,$($)%$%*&('7&-%)'&4'.')($+8)'.'.'&4$&%*&+$.&'/.&$)%&*%'/%&&$.-&%*%&&'&(&'&+*&&.&/3&,&,('2,&+)&)$&"
-    b"%)'&.'&%*(,-($&%$1,$(&&&*7/$%')%-%3,+&5'&%&*%&0&(*,(&&*(&&*&/%*.')('),(,'/('%/&,&$(2$($%$7$1'&&,&(*%"
-    b",2,$)2&2%,)$%*&(&'&()$&)($,%-%&*&&.&&',,($($&%&),$('%,$&&&('(&,)')&%&*+$)%&6&&+-1-(&&*%0%*(,*1$%*+$1"
-    b"&'&4'%,$+'&7',%2&)$2&(*7*($)('%'&&1$%)*+'2+,$(,&3%,&$)(,$&(*,1&'+$%-(',($('%&)&-%$&%-(0,($,&+*%0%*()"
-    b"*&&%*($2,.$+$%'&&+$&)(')%*%&-()$&&%$($2+)-,%&$%'+*,.&$.&&,$(5'%&-%)&*%$1/'%&)2,3.'5&%)$)%&-(,,'&%/'("
-    b"*&%')+$+&'+)*(2*%)')&($)1&))-($(*&&2%')%$(*%0,)(&'%)&/,'($)%))&$.$%$)+*($+,3%&-.'($(&$%*&/%'%&))'&()"
-    b"'($()&))-1-(*('(&$%*&&)&)(*(*+'(0%$&%*%&)'&2,)&)+))$1&*(5$%&').,$2,.-,(6&%$/%&&$(&*('%/*+*.&-(*%))$+"
-    b"'&&,%&*.&$8+$(&$%&'(-+2'('($2&&5('+&$)1$%&,)&'($%<%-%2'%&)$/%',&%&'($%$7,522'+*&)1$.$%)2)&$%*($,.),$"
-    b"(,3&%$&(-)(&)-)&%$+$+&*%$+$&+&'%'.,')%'&/.&$)2&()&$.&$)&.').$(&,)$&),&%-.')/+*(2,$&%*($)()&$+)$&)($("
-    b"&$))+-()'2(*%&'&%-,/%)'%$/&/($%&$&&&%/$()$&('&(,$&%-/()$)&/%5*+'.&'%$&.-+),$)+&&)&)$&)('+'&+')%&&-))"
-    b"%&-%)$($&2.&$%6($%$.$+$&(-&/%)*)%6(2&$))%&2*%',5%&-%$)($&()&)'&&/%2-&5($)&%'&%)'&)%&*%-)%&,$%,$+)2&&"
-    b"'7';&+,*)&,%-($&('2%)-&)&&4&&,&'()&'($%/&'.&$)&()&/&*)5%/$('(&*(3%'()0,%&-%-&+&$2)&($&()'%$&()0.'&%*"
-    b"&&2%&*%$1$&.'%,,,$)&%-(&&*()$)24)'&%$($+)$(',/&%)*%'%*%&&-&%',=$%)'%6%0/+)&$))+$&&%)*+'),+&'(&*()$($"
-    b"%/&8/'(&&&$)%*&&1&$())&-%&*%$)()/&'&&%/)-+*2,&%0)%&$&%$1'7$('%-&,($%9&,)&%&$.&*2(/$('+,$,.'(&&*%',%$"
-    b",,,&%/,$+&&,-+-%*&%-,($&(/$(/&&/&)$1)*&&)&.))'5%)*%-()/$%&)$%$()0&+'%'('&4$)+/&$($,%'&+&$&&&%*%-&%-&"
-    b").&$()$&%')%*)(*%)0(*%0&2%,,'&+'(*('(-.-+$,&%&&)$(0%',,&,&%&/&-40($1)'()$&.$)+$&&(*+-&%6&(&'+8$&%&&&"
-    b"*+*%-($%',()5$(8'%-/+'.&'%$&.&&'1$(,*&%,'(*%)'()*%$))%&,2)6&)($,()'%'&%$/),%$%$@)'/($%&&)$%*&&+)$%3%"
-    b"/&&'($.,)-&2%2&$%*&%*+$)($&))(&'.'))&+&,-.,$.$+$.*(-(3%'(&$.&)$&%$%*)/($)+$%&*&()$+*4)$&&&%-(0))%$%'"
-    b"($%$.&&*%,)0&('+$%-(&8$(&'/)&%&)$1'),,&:'(&*%$&%&8'('($,%&))$%-())'%0,.'&+*+$,($&&(*%$2%$%'(&$)+&?($"
-    b")(')&%*($%'&%-&).&3($()*&15&&$)%&&'.$,($&%-('%&*,&8.$%$1$%,&&&)$/(5&$)(0/,+&&*/)%'&)%'+-70%)$&%$(*($"
-    b"%0)1$+0&($&(&'&&&()&-7-%$+)&)'%,$)(0)+$,/)%*.-(*)%,)'()&2*%/&2&&$&.3&%&&-+$(')($&('+5'&%$1$1)$(&*(&&"
-    b"&'&%*,%&)$(,'27$,%&*,&%)&)&*(0&+$+2$($8&1*&($),)&())-&%$(&))*)4&$)(&'&%)6&(,$1$&)2+$('%$+,0%&',.&-%&"
-    b")$&)%,&$.)'&+,2)/$($&&%&5*&.$@')&($7'&1$%*&&,('%*%'2%&'&&,%$%*),($%)$('(*(,)'&(*('.$&.)&')1$;)%,'(*("
-    b"*%)2/&'&%'>%$()'()),$/%'.)-%)$)+$1$&/($1$%-%)&*%&*./-%*&&(2'(,$&&+$&&%$/%$/(&$($&.'%'&%,$,%'+0%&'.-+"
-    b"'%&/&*)+$)%*($%),3(*/)7'4)*%,$1)-&($7,*)%5&$.&*(/8$+$4'&%$%*7')&/,%&$&%$%$/('&&(*&+,*,/%&&'%-(&)$)%*"
-    b"&&&%*+5*&%*%&/'%-(*)4'(&&&*%*)&(,*()&$&&1$%/&$%'+&-%$($('C&')%*)($)&(,/&$('&+-%*&&)&%&$%'.&'%$+,*&.*"
-    b"(*%&$%*()'+'('/7&)$&,%$%2$2%',))%$%*5+,$)(&),$,&&.,6&(,$('&+/*&%&*+/&)')(*:$+$.&$($($&%-(&2'&&%2'&&&"
-    b".5$%'&&%*)(-%$%2&*+)2$%&'2('4,)'.-%*(-&%$(*%0&5),%'&%&$1&&/'(0&/%'/(-%$(*+$&&%&',1*&+*&%&&'%$%)$)&)1"
-    b"$&)(*%9&($))2%)$&()$($(&'(&*+'&)($(')(,'%$%0&.&*(&$1&':&&,&&'&(,$&),(')2($($%&,$%-)%&'4&&/)'5+$&%$%&"
-    b"-&/%$%,-&.':,$+-.$/.$+/-+$%'($(*%',%'%*($/+'&+-($&%2$+3&)(/'),+$)&%)&$1,$.&&&$&+*&2+$($%)$)(*&('1$5&"
-    b"+*%-/&%'%,'%*%&$/+*%0+$(3&%&)&5')%$%'&%-)(/)$)(&)$&,%&&&'/&()2*(')&()$,&%'%/-%'()')+&*%'%,<&&%&'&(0("
-    b"&$($(&6)%'(-&&&,($)+$))%0(&-,7)'()$,)($(0%&)'%2&$&+//,))'&%'('&%-(0%/&$)8,&%0&1&$('&&('($.$%-%&5*%-."
-    b"&*&('%$%*,4'.*(/&$($&(0,(,/,$/7$%&$&(0&))&%5$()/$%'(&$%/$%5$.*/,8&($/+)$%$($('%5'%),&&*.$&/&(/-.&*51"
-    b"&'&/&)1$,%$%-.'($,%'(*(&'&&)+)*(,$(//&)$.&-.$%)$&5&.&$1),$%*&%$($+$('&(,)&*%&,)0%&*&()$%$(/'(3('(&$,"
-    b")12$,%&*&%'.'2,(0%$.'%'&%0%)-,&)(,$%&$)1&-&+'&&%&-)&%-&+&3(,$"
-)
-_stage2_cache[(3000, 100000)] = (
-    3001, [2 * (c - 35) for c in _STAGE2_GAPS_3000_100000])
+
+# Stage-2 slices of the master gap bytes per bound pair:
+# (B1, B2) -> (first prime > B1, gap start, gap end).
+_STAGE2_SLICES = {
+    (500, 8000): (503, 0, 911),
+    (1000, 20000): (1009, 73, 2166),
+    (3000, 100000): (3001, 335, 9496),
+}
+_stage_data = None
 
 
-def _pm1_ratios(b1):
-    """Checkpoint ratios whose product is lcm(1..b1).
+def _get_stage_data():
+    """Decode the compressed stage data once, on first use.
 
-    Checkpoints are 500, 1000, 2000 (truncated at b1); applying the
-    ratios in sequence with a gcd check after each one reaches the
-    full stage-1 exponent while letting solved batch members leave
-    the modulus as early as possible.
+    Returns (ratios_by_b1, gaps_by_bounds) where gaps_by_bounds
+    maps (B1, B2) to (first_prime, encoded_gaps, distinct_bytes).
     """
-    ratios = _pm1_ratios_cache.get(b1)
-    if ratios is None:
-        primes = _primes_upto(b1)
+    global _stage_data
+    if _stage_data is None:
+        from binascii import a2b_base64
+        from zlib import decompress
+
+        raw = decompress(a2b_base64(_STAGE_BLOB))
+        master_gaps = raw[:9496]
+        ratio_bytes = raw[9496:]
         ratios = []
-        prev = 1
-        for bound in (500, 1000, 2000):
-            if bound > b1:
-                break
-            exponent = 1
-            for p in primes:
-                if p > bound:
-                    break
-                q = p
-                while q * p <= bound:
-                    q *= p
-                exponent *= q
-            ratios.append(exponent // prev)
-            prev = exponent
-        ratios = tuple(ratios)
-        _pm1_ratios_cache[b1] = ratios
-    return ratios
-
-
-def _stage2_data(b1, b2):
-    key = (b1, b2)
-    data = _stage2_cache.get(key)
-    if data is None:
-        primes = [p for p in _primes_upto(b2) if p > b1]
-        gaps = [primes[i] - primes[i - 1] for i in range(1, len(primes))]
-        data = (primes[0] if primes else None, gaps)
-        _stage2_cache[key] = data
-    return data
+        pos = 0
+        for length in (91, 90, 180, 182):
+            ratios.append(int.from_bytes(ratio_bytes[pos:pos + length],
+                                         "big"))
+            pos += length
+        ratios_by_b1 = {500: ratios[:1], 1000: ratios[:2],
+                        3000: ratios}
+        gaps_by_bounds = {}
+        for bounds, (first, start, end) in _STAGE2_SLICES.items():
+            gaps = master_gaps[start:end]
+            gaps_by_bounds[bounds] = (first, gaps, sorted(set(gaps)))
+        _stage_data = (ratios_by_b1, gaps_by_bounds)
+    return _stage_data
 
 
 def _jacobi(a, n):
@@ -255,7 +202,9 @@ def _strong_lucas(n):
     perfect square, has no prime factor <= 1000, and already passed
     strong Miller-Rabin base 2.  A V-only chain is used: with
     gcd(D, n) = 1, U_d == 0 iff 2*V_{d+1} == P*V_d (mod n), because
-    D*U_d = 2*V_{d+1} - P*V_d.
+    D*U_d = 2*V_{d+1} - P*V_d.  Every candidate D is 1 mod 4, so
+    by quadratic reciprocity Jacobi(D / n) equals the tiny
+    Jacobi(n mod |D| / |D|).
     """
     if n % 5 in (2, 3):
         # Jacobi(5 / n) = (n / 5) = -1 by quadratic reciprocity.
@@ -263,7 +212,8 @@ def _strong_lucas(n):
     else:
         d_param = -7
         while True:
-            j = _jacobi(d_param, n)
+            j = _jacobi(n % -d_param if d_param < 0 else n % d_param,
+                        -d_param if d_param < 0 else d_param)
             if j == -1:
                 break
             if j == 0:
@@ -278,32 +228,26 @@ def _strong_lucas(n):
     s = (d & -d).bit_length() - 1
     d >>= s
     if q_param == -1:
-        # Q = -1: Q**k is just a sign, tracked by the parity of k.
-        # Maintain (V_k, V_{k+1}) starting from k = 1: V_1 = P = 1,
-        # V_2 = P**2 - 2Q = 3.
+        # Q = -1: Q**k is just a sign.  Maintain (V_k, V_{k+1})
+        # starting from k = 1: V_1 = P = 1, V_2 = P**2 - 2Q = 3.
         vk, vk1 = 1, 3 % n
-        k_odd = True
+        sign = -1  # Q**k
         for bit in bin(d)[3:]:
-            if k_odd:
-                v2k = (vk * vk + 2) % n
-                v2k1 = (vk * vk1 + 1) % n
-            else:
-                v2k = (vk * vk - 2) % n
-                v2k1 = (vk * vk1 - 1) % n
+            v2k = (vk * vk - 2 * sign) % n
+            v2k1 = (vk * vk1 - sign) % n
             if bit == "0":
                 vk, vk1 = v2k, v2k1
-                k_odd = False
+                sign = 1
             else:
-                vk1 = (vk1 * vk1 - 2) % n if k_odd else (vk1 * vk1 + 2) % n
+                vk1 = (vk1 * vk1 + 2 * sign) % n
                 vk = v2k1
-                k_odd = True
+                sign = -1
         if vk == 0 or (2 * vk1 - vk) % n == 0:
             return True
         v = vk
-        e_odd = k_odd
         for _ in range(s - 1):
-            v = (v * v + 2) % n if e_odd else (v * v - 2) % n
-            e_odd = False
+            v = (v * v - 2 * sign) % n
+            sign = 1
             if v == 0:
                 return True
         return False
@@ -319,7 +263,7 @@ def _strong_lucas(n):
         else:
             vk1 = (vk1 * vk1 - 2 * qk * q_param) % n
             vk = v2k1
-            qk = qk * qk % n * q_param % n
+            qk = qk * qk * q_param % n
     if vk == 0 or (2 * vk1 - vk) % n == 0:
         return True
     v, qe = vk, qk
@@ -434,78 +378,113 @@ def _extract(found, remaining, g):
 def _pm1_group(numbers, b1, b2):
     """Pollard p-1 on one batch; return {m: proper factor} solved.
 
-    Works modulo the product of the batch, so one pow() / one
-    stage-2 step advances every member at once.  Members p-1 cannot
-    split are absent from the result and fall through to rho.
+    Stage 1 runs on subgroups of at most three numbers: the
+    checkpoint powers are C-implemented pow() calls, cheaper
+    modulo a smaller product, and solved members leave their
+    subgroup early.  Surviving residues are recombined with CRT
+    (batch members are pairwise coprime after the shared-factor
+    pass below), and stage 2 then walks the primes in (B1, B2]
+    modulo the product of the whole batch, so one Python-level
+    step advances every member at once.  Members p-1 cannot split
+    are absent from the result and fall through to rho.
     """
     found = {}
-    remaining = list(numbers)
-    modulus = prod(remaining)
-    b = 2
-    # Stage 1: checkpoint ratios up to b1.
-    for ratio in _pm1_ratios(b1):
-        b = pow(b, ratio, modulus)
-        g = gcd(b - 1, modulus)
-        if g > 1:
-            remaining = _extract(found, remaining, g)
-            if not remaining:
-                return found
-            modulus = prod(remaining)
-            b %= modulus
-        if b == 1:
-            # 1 modulo every remaining member: further p-1 work with
-            # this base can never split them.
-            return found
-    # Drop members the stage-1 base already covers entirely
-    # (b == 1 mod m): p-1 can never split them, and leaving them in
-    # the modulus would make every stage-2 block gcd divisible by
-    # m, triggering a futile replay per block.
-    alive = [m for m in remaining if b % m != 1]
+    # A prime factor shared by two batch members splits both of
+    # them at once; extracting those first also makes the batch
+    # pairwise coprime, which the CRT recombination relies on.
+    remaining = []
+    for m in numbers:
+        keep = True
+        still = []
+        for other in remaining:
+            d = gcd(m, other)
+            if d == 1:
+                still.append(other)
+            elif d == other:
+                # other is a proper factor of m.
+                found[m] = other
+                keep = False
+                still.append(other)
+            elif d == m:
+                found[other] = m
+            else:
+                found[m] = d
+                found[other] = d
+                keep = False
+        remaining = still
+        if keep:
+            remaining.append(m)
+    if not remaining:
+        return found
+    ratios_by_b1, gaps_by_bounds = _get_stage_data()
+    # Stage 1 on subgroups of at most three, checkpoint by
+    # checkpoint with a gcd after each one.
+    alive = []  # (m, stage-1 base residue mod m)
+    for subgroup in _balanced_groups(remaining, 3):
+        members = list(subgroup)
+        modulus = prod(members)
+        b = 2
+        for ratio in ratios_by_b1[b1]:
+            b = pow(b, ratio, modulus)
+            g = gcd(b - 1, modulus)
+            if g > 1:
+                members = _extract(found, members, g)
+                if not members:
+                    break
+                modulus = prod(members)
+                b %= modulus
+            if b == 1:
+                break
+        # Members with b == 1 (mod m) can never be split by p-1
+        # with this base; drop them to rho instead of letting
+        # them poison every stage-2 block gcd.
+        for m in members:
+            residue = b % m
+            if residue != 1:
+                alive.append((m, residue))
     if not alive:
         return found
-    if len(alive) != len(remaining):
-        remaining = alive
-        modulus = prod(remaining)
-        b %= modulus
+    remaining = [m for m, _ in alive]
+    # Recombine the stage-1 residues modulo the batch product.
+    modulus = remaining[0]
+    b = alive[0][1]
+    for m, residue in alive[1:]:
+        t = (residue - b) * pow(modulus, -1, m) % m
+        b += modulus * t
+        modulus *= m
     # Stage 2: primes ell in (b1, b2]; check b**ell == 1 (mod p)
-    # for a factor p of some member, batching the gcd every 64
+    # for a factor p of some member, batching the gcd every 128
     # primes.  Consecutive primes differ by a small even gap, so
-    # b**ell updates by one multiply with a precomputed gap power.
-    # No per-step values are stored: if both sides of a member
-    # collide inside one block, the block is replayed from its
-    # starting value.
-    first_prime, gaps = _stage2_data(b1, b2)
-    if first_prime is None:
-        return found
-    if not gaps:
-        g = gcd(pow(b, first_prime, modulus) - 1, modulus)
-        if g > 1:
-            _extract(found, remaining, g)
-        return found
+    # b**ell updates by one multiply with a precomputed gap power,
+    # indexed directly by the encoded gap byte.  No per-step values
+    # are stored: if both sides of a member collide inside one
+    # block, the block is replayed from its starting value.
+    first_prime, gaps, distinct = gaps_by_bounds[(b1, b2)]
 
     def gap_powers(base, mod):
-        powers = {}
+        powers = [0] * 256
         step = base * base % mod
         current = 2
         value = step
-        for gap in sorted(set(gaps)):
+        for code in distinct:
+            gap = 2 * (code - 35)
             while current < gap:
                 value = value * step % mod
                 current += 2
-            powers[gap] = value
+            powers[code] = value
         return powers
 
     gap_pow = gap_powers(b, modulus)
     cur = pow(b, first_prime, modulus)
     # The first prime itself is checked with the first block.
     pending_first = cur - 1
-    for start in range(0, len(gaps), 64):
-        block = gaps[start:start + 64]
+    for start in range(0, len(gaps), 128):
+        block = gaps[start:start + 128]
         block_start = cur
         q = pending_first
         pending_first = 1
-        for gap in block:
-            cur = cur * gap_pow[gap] % modulus
+        for code in block:
+            cur = cur * gap_pow[code] % modulus
             q = q * (cur - 1) % modulus
         g = gcd(q, modulus)
         if g == 1:
@@ -520,8 +499,8 @@ def _pm1_group(numbers, b1, b2):
                 # prime by prime to isolate one side.
                 replay = block_start
                 candidates = [replay]
-                for gap in block:
-                    replay = replay * gap_pow[gap] % modulus
+                for code in block:
+                    replay = replay * gap_pow[code] % modulus
                     candidates.append(replay)
                 hit = None
                 for v in candidates:
@@ -546,7 +525,8 @@ def _pm1_group(numbers, b1, b2):
         b %= modulus
         # Gap powers were modulo the old modulus; the new modulus
         # divides it, so reduce instead of recomputing.
-        gap_pow = {gap: value % modulus for gap, value in gap_pow.items()}
+        for code in distinct:
+            gap_pow[code] %= modulus
     return found
 
 
@@ -714,42 +694,113 @@ def _split_hard(items):
     return pieces
 
 
+def _prod_tree(values):
+    """Product of a list via a balanced tree (cheaper for big ints)."""
+    values = list(values)
+    while len(values) > 1:
+        values = [values[i] * values[i + 1] if i + 1 < len(values)
+                  else values[i]
+                  for i in range(0, len(values), 2)]
+    return values[0] if values else 1
+
+
+def _strip_deep(uniq, results):
+    """Strip prime factors <= 10000 from every value in place.
+
+    One gcd of the product of all inputs against the primorial of
+    the primes <= 10000 finds every such prime that divides any
+    input; only those primes are then divided out per number.
+    Returns the remaining piece per index (1 if fully factored).
+    """
+    primes = _primes_upto(10000)
+    batch_gcd = gcd(_prod_tree(uniq), _prod_tree(primes))
+    relevant = []
+    rest = batch_gcd
+    for p in primes:
+        if rest == 1:
+            break
+        if rest % p == 0:
+            relevant.append(p)
+            while rest % p == 0:
+                rest //= p
+    pieces = []
+    for idx, n in enumerate(uniq):
+        m = n
+        if relevant:
+            if len(relevant) <= 24:
+                for p in relevant:
+                    while m % p == 0:
+                        results[idx].append(p)
+                        m //= p
+            else:
+                g = gcd(m, batch_gcd)
+                for p in relevant:
+                    if g == 1:
+                        break
+                    if p * p > g:
+                        while m % g == 0:
+                            results[idx].append(g)
+                            m //= g
+                        break
+                    if g % p == 0:
+                        while m % p == 0:
+                            results[idx].append(p)
+                            m //= p
+                        while g % p == 0:
+                            g //= p
+        pieces.append(m)
+    return pieces
+
+
 def factor_all(values):
     """Return a list of sorted prime-factor lists, one per input value."""
     uniq = list(dict.fromkeys(values))
     results = [[] for _ in uniq]
+    # Mid-sized inputs benefit from the deeper batch strip; large
+    # prime/semiprime inputs and tiny inputs are already cheapest
+    # with the plain primorial strip.
+    mid_count = sum(1 for v in uniq if 100000000 < v < 1 << 38)
     pieces = []
-    for idx, n in enumerate(uniq):
-        m = n
-        g = gcd(m, _PRIMORIAL)
-        if g > 1:
-            for p in _SMALL_PRIMES:
-                if g == 1:
-                    break
-                if p * p > g:
-                    # g itself is prime.
-                    while m % g == 0:
-                        results[idx].append(g)
-                        m //= g
-                    g = 1
-                    break
-                if g % p == 0:
-                    while m % p == 0:
-                        results[idx].append(p)
-                        m //= p
-                    while g % p == 0:
-                        g //= p
-        if m > 1:
-            pieces.append((idx, m))
+    if mid_count >= 16:
+        remaining = _strip_deep(uniq, results)
+        prime_limit = 100000000
+        for idx, m in enumerate(remaining):
+            if m > 1:
+                pieces.append((idx, m))
+    else:
+        prime_limit = 1000000
+        for idx, n in enumerate(uniq):
+            m = n
+            g = gcd(m, _PRIMORIAL)
+            if g > 1:
+                for p in _SMALL_PRIMES:
+                    if g == 1:
+                        break
+                    if p * p > g:
+                        # g itself is prime.
+                        while m % g == 0:
+                            results[idx].append(g)
+                            m //= g
+                        g = 1
+                        break
+                    if g % p == 0:
+                        while m % p == 0:
+                            results[idx].append(p)
+                            m //= p
+                        while g % p == 0:
+                            g //= p
+            if m > 1:
+                pieces.append((idx, m))
     while pieces:
         # Classify each piece exactly once: prime, perfect square
         # (recurse on the root), or hard composite to split.  Every
-        # piece is coprime to the primorial, so a piece <= 10**6
-        # has no prime factor <= 1000 and must be prime.
+        # piece is coprime to the strip primorial, so a piece at or
+        # below prime_limit has no stripped prime factor and must
+        # be prime.
         hard = []
         next_pieces = []
         for idx, m in pieces:
-            if m <= 1000000:
+            if m <= prime_limit:
                 results[idx].append(m)
                 continue
             root = isqrt(m)
