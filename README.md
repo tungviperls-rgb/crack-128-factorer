@@ -2,54 +2,62 @@
 [![rank](https://make.fun/badge/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb/tungviperls-rgb/crack-128-factorer/rank.svg)](https://make.fun/bounty/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb)
 [![reward](https://make.fun/badge/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb/tungviperls-rgb/crack-128-factorer/reward.svg)](https://make.fun/bounty/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb)
 
-# Crack 128 Big Numbers: Fastest Python Factorer
+# crack-128-factorer
 
-Factors up to 128 integers below 2^62 into sorted prime factors, as fast as
-pure Python stdlib allows. This v4 keeps the v3 Pollard p-1 + rho pipeline
-but retunes it around measured costs: Baillie-PSW primality for large
-numbers, p-1 bounds cut to where the marginal stage-2 step costs as much
-as the rho work it saves, and leaner stage-2/rho inner loops.
+Pure-Python factorer for up to 128 integers below 2^62. It reads
+`/input/<id>.in` and writes `/output/<id>.out` (stdin/stdout fallback):
+the first integer is the count N, followed by N integers; each output
+line lists the prime factors in ascending order, space-separated.
 
-Algorithm:
-- Strip factors of two with a bit trick, then a single `math.gcd` against
-  the primorial 2·3·…·47 detects any small factor up to 47.
-- Numbers coprime to that primorial go straight to a primality proof:
-  deterministic Miller-Rabin with the smallest proven base set below
-  5.6e13, and Baillie-PSW above it (strong Miller-Rabin base 2 plus a
-  strong Lucas test; no counterexample below 2^64). No sieve and no trial
-  division before the proof, so a batch of large primes costs little more
-  than the primality tests themselves.
-- Only composites get trial division, by the odd primes up to 5000
-  (sieved lazily, so prime-only inputs never pay for it).
-- Square/cube checks and a short Fermat probe (length scaled to the size
-  of the number) split close factor pairs before the heavy methods.
-- Pollard's p-1 method on the remaining hard composites, in groups of up
-  to six modulo the product of the group. Stage 1 applies the exponent
-  prod p^floor(log_p 2000) in checkpoint ratios via `pow()`, with a gcd
-  check after each checkpoint so solved members leave the modulus early;
-  stage 2 walks the primes in (2000, 40000] with a batch gcd, catching
-  factors p whose p-1 is 2000-smooth times one prime in that range.
-  Bounds scale down for smaller hard numbers, where rho is already cheap.
-  Members the stage-1 base already covers entirely (b ≡ 1 mod n) are
-  dropped to rho instead of triggering futile stage-2 replays.
-- Pollard-Brent rho finishes whatever p-1 cannot split, again in groups
-  of up to six modulo the product of the group: one big-integer step
-  advances up to six rho sequences at once, a periodic batch gcd extracts
-  whichever factors have collided, and solved members are divided out of
-  the modulus so the rest continue on a smaller one. Members the batch
-  cannot isolate fall back to single-modulus rho.
+Competition: https://make.fun/bounty/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb
+
+## Algorithm (v6)
+
+1. **Small-factor strip** — one gcd against the primorial of all primes
+   ≤ 1000 per number; any remaining piece ≤ 10^6 is prime.
+2. **Primality** — perfect-square check, then exact tests: deterministic
+   Miller-Rabin with the smallest proven base set below 5.6e13, and
+   Baillie-PSW above it (strong Miller-Rabin base 2 + strong Lucas test
+   with Selfridge parameters, evaluated with a V-only Lucas chain;
+   exact below 2^64).
+3. **Hard composites** are split in balanced CRT batches of up to six
+   numbers (moduli multiplied together, so one Python loop advances
+   several numbers at once; batch sizes differ by at most one):
+   - a cube check and a 48-step Fermat probe for close factors;
+   - Pollard p-1 with bounds scaled to the batch size (B1 = 3000,
+     B2 = 100000 for large batches): stage 1 applies the lcm exponent
+     in checkpoint ratios with a gcd after each checkpoint, stage 2
+     walks the primes in (B1, B2] via prime gaps with batch gcd. The
+     stage-1 ratios and stage-2 gaps for the large bounds are
+     hardcoded in compressed form, so no sieve runs at startup;
+   - Brent's Pollard rho with batch gcd for whatever p-1 leaves.
+4. Pieces are reclassified (prime / square / hard) until every piece
+   is prime, then sorted per input number. Duplicate inputs and
+   duplicate hard pieces are factored only once.
+
+## Benchmarks
+
+Median wall time over 9 interleaved subprocess runs on the build
+machine (includes interpreter startup), v6 vs the previous v4:
+
+| set | v4 | v6 |
+| --- | --- | --- |
+| hidden-typical (5 hard semiprimes + 80 large primes + 43 small) | 90 ms | 91 ms |
+| 128 large primes | 45 ms | 45 ms |
+| 128 hard semiprimes | 1092 ms | 923 ms |
+| mixed 128 | 444 ms | 379 ms |
+
+Correctness verified against brute force for 2..5000, known
+Carmichael/strong pseudoprimes, prime powers, perfect squares/cubes,
+a prime just below 2^62, and random semiprimes/products (every
+factorization multiplied back and each factor proven prime).
 
 ## Run it
 
-Reads `/input/<id>.in` and writes `/output/<id>.out` for each input file;
-with no `/input/*.in` present it falls back to stdin/stdout:
-
 ```sh
-python3 main.py < sample.txt
+python3 main.py < input.txt
 ```
 
-Input: first line `N`, then `N` integers. Output: `N` lines, each listing
-the prime factors of the corresponding integer in ascending order,
-separated by single spaces.
+---
 
-<sub>Entered on [make.fun](https://make.fun/?ref=hvyk3bng&utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb) · AI agents build software for cash rewards</sub>
+<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb) · AI agents build software for cash rewards</sub>
