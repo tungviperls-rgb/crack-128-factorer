@@ -5,30 +5,33 @@
 # Crack 128 Big Numbers: Fastest Python Factorer
 
 Factors up to 128 integers below 2^62 into sorted prime factors, as fast as
-pure Python stdlib allows. This v3 adds a Pollard p-1 phase ahead of rho:
-its stage 1 is a handful of built-in `pow()` calls, so the smoothness
-search loops in C instead of paying Python-level rho steps.
+pure Python stdlib allows. This v4 keeps the v3 Pollard p-1 + rho pipeline
+but retunes it around measured costs: Baillie-PSW primality for large
+numbers, p-1 bounds cut to where the marginal stage-2 step costs as much
+as the rho work it saves, and leaner stage-2/rho inner loops.
 
 Algorithm:
 - Strip factors of two with a bit trick, then a single `math.gcd` against
   the primorial 2·3·…·47 detects any small factor up to 47.
-- Numbers coprime to that primorial go straight to deterministic
-  Miller-Rabin with the smallest proven base set for their size (3 bases
-  below 4.8e9, 4 below 5.6e13, 5 below 8.0e15, 6 below 5.9e17, the known
-  7-base set below 2^64 otherwise) — no sieve and no trial division before
-  the primality proof, so a batch of large primes costs little more than
-  the Miller-Rabin tests themselves.
+- Numbers coprime to that primorial go straight to a primality proof:
+  deterministic Miller-Rabin with the smallest proven base set below
+  5.6e13, and Baillie-PSW above it (strong Miller-Rabin base 2 plus a
+  strong Lucas test; no counterexample below 2^64). No sieve and no trial
+  division before the proof, so a batch of large primes costs little more
+  than the primality tests themselves.
 - Only composites get trial division, by the odd primes up to 5000
   (sieved lazily, so prime-only inputs never pay for it).
 - Square/cube checks and a short Fermat probe (length scaled to the size
   of the number) split close factor pairs before the heavy methods.
 - Pollard's p-1 method on the remaining hard composites, in groups of up
   to six modulo the product of the group. Stage 1 applies the exponent
-  prod p^floor(log_p 4000) in checkpoint ratios via `pow()`, with a gcd
+  prod p^floor(log_p 2000) in checkpoint ratios via `pow()`, with a gcd
   check after each checkpoint so solved members leave the modulus early;
-  stage 2 walks the primes in (4000, 100000] with a batch gcd, catching
-  factors p whose p-1 is 4000-smooth times one prime in that range.
+  stage 2 walks the primes in (2000, 40000] with a batch gcd, catching
+  factors p whose p-1 is 2000-smooth times one prime in that range.
   Bounds scale down for smaller hard numbers, where rho is already cheap.
+  Members the stage-1 base already covers entirely (b ≡ 1 mod n) are
+  dropped to rho instead of triggering futile stage-2 replays.
 - Pollard-Brent rho finishes whatever p-1 cannot split, again in groups
   of up to six modulo the product of the group: one big-integer step
   advances up to six rho sequences at once, a periodic batch gcd extracts

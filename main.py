@@ -6,22 +6,27 @@ primality proof itself:
 
   1. Strip factors of two with a bit trick, then one gcd against the
      primorial 2*3*...*47 tells whether any small factor <= 47 exists.
-  2. Numbers coprime to that primorial go straight to deterministic
-     Miller-Rabin with the smallest proven base set for their size
-     (3 bases below 4.8e9, 4 below 5.6e13, 5 below 8.0e15, 6 below
-     5.9e17, the known 7-base set below 2**64 otherwise) -- no sieve
-     and no trial division before the primality proof.
+  2. Numbers coprime to that primorial go straight to a primality
+     proof: deterministic Miller-Rabin with the smallest proven base
+     set for their size below 5.6e13, and the Baillie-PSW test above
+     it (one strong Miller-Rabin round base 2 plus a strong Lucas
+     test; no counterexample exists below 2**64).  BPSW replaces six
+     extra Miller-Rabin pow() calls with a short Python-level Lucas
+     ladder, which is measurably cheaper at 62 bits.  No sieve and no
+     trial division run before the proof.
   3. Only composites get trial division, by the odd primes up to 5000.
   4. Remaining hard composites first go through Pollard's p-1 method
      in groups of up to six modulo the product of the group.  Stage 1
      is a handful of built-in pow() calls (the exponent is the product
-     of the prime powers <= 4000, applied in checkpoint ratios so a
+     of the prime powers <= 2000, applied in checkpoint ratios so a
      solved member leaves the modulus early); because pow() loops in
      C, this is far cheaper per unit of smoothness than a Python-level
-     rho step.  Stage 2 then walks the primes in (4000, 100000] with
-     a batch gcd, catching factors p whose p-1 is 4000-smooth times
-     one prime in that range.  Together they split a large fraction
-     of hard semiprimes before rho starts.
+     rho step.  Stage 2 then walks the primes in (2000, 40000] with a
+     batch gcd, catching factors p whose p-1 is 2000-smooth times one
+     prime in that range.  The bounds are tuned to where the marginal
+     stage-2 step costs as much as the rho work it saves: wider
+     bounds (4000/100000) catch only slightly more semiprimes but
+     cost several times more stage-2 steps.
   5. Whatever p-1 cannot split is finished by Pollard-Brent rho,
      again in groups of up to six modulo the product of the group:
      one big-integer step advances every member's rho sequence at
@@ -38,31 +43,18 @@ import os
 import sys
 from math import gcd, isqrt, prod
 
-
-def bisect_right(a, x):
-    # Imported lazily: prime-only inputs never reach p-1 stage 2, so
-    # they should not pay the bisect/itertools import cost at startup.
-    from bisect import bisect_right as _bisect_right
-    return _bisect_right(a, x)
-
 # Product of the primes <= 47; one gcd against it replaces trial
 # division by those primes.
 _PRIMORIAL_47 = 614889782588491410
 
-# Deterministic Miller-Rabin base sets by size (Jaeschke / Worley /
-# Sinclair; each bound is the first composite passing that set, so the
-# set is exact strictly below its bound).
+# Deterministic Miller-Rabin base sets by size (Jaeschke; each bound
+# is the first composite passing that set, so the set is exact
+# strictly below its bound).  Above the last bound Baillie-PSW runs.
 _MR_TIERS = (
     (4759123141, (2, 7, 61)),
     (55245642489451, (2, 141889084524735, 1199124725622454117,
                       11096072698276303650)),
-    (7999252175582851, (2, 4130806001517, 149795463772692060,
-                        186635894390467037, 3967304179347715805)),
-    (585226005592931977, (2, 123635709730000, 9233062284813009,
-                          43835965440333360, 761179012939631437,
-                          1263739024124850375)),
 )
-_MR_BASES_64 = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 
 
 def _primes_upto(limit):
@@ -102,30 +94,128 @@ class _LazyTrialPrimes:
 _TRIAL_PRIMES = _LazyTrialPrimes(False)
 _TRIAL_PRIMES_FROM_53 = _LazyTrialPrimes(True)
 
-# Pollard p-1 stage-1 checkpoint exponent ratios.  The stage-1
-# exponent for bound B is prod p**floor(log_p B) over primes p <= B;
-# these are the ratios E(500), E(1000)/E(500), E(2000)/E(1000) and
-# E(4000)/E(2000), so applying them in sequence with a gcd check
-# after each one reaches E(4000) while letting solved group members
-# leave the modulus as early as possible.
-_PM1_RATIOS = (
-    0xd474c2d4b7330cfeb00f3a1574d81ab823102ec91693c48d9845eb359c0da8609477df49598d1d838c8bb315a5add55bb193f4f790e6ec892e4779986fefd0b8ce5273a38952ee050f1dc5dda487cf80484dd0af21644a26fd100,
-    0x48487fe8a3201ea3f39f737ad7b477397ce555539ec16d23e39319aff02d6d2b8d5db0baf5a9dd3ea2d5e8b6c5b205c33e451150a62c9d412b9b196f4eb6a704b34073af75aa7884521d2afb45860dc2775ef4d6473bbc0d25a,
-    0xb260c7d25a38a59a26c2f0ba2f50e4514b1a74b31db385b2a4154b3d95d4ea24683389c69f5db5acece769b1067a7238b98f857b21927ae9d42bedc55bfd5ae3650f44fb72d99160a8d06e443c747a342d0a9aff32086cadc11a3c41b6f576a10c2422737844dfc1f535cef92dda68f6923c57b4a1619d328efb8e4e5eb165a1d88a1f79b76c65813f3da06e1b45997606d585589a195684573d4c14c34be741a933a7cb467ac720a5337a19a1de461b922acf72,
-    0x5ac6e06263b940546b3c17fb3ebff0dbe1ca379839579197c404ac39b4cf32836b1be4a9afde062b93519d07f991e0788fe85d4c9a844bb1a6b847ffbc4eef9ac871bb203292649b4a627b8920000cb3435004b4d546748338524a54b9988e839bf6ef69ccdff9c32cd8e98effe7cd5c4e26e0fe1798d26daf7a2291eec3db6120586203f03a2e15452d9c5d86f83641d6c8d0e037d94e6f257d54630a1d9151d538ff944adce1949d7c56a84409d1d454ef5e6da8970bb0ff2bac8ff52ffdd809dc56c92ae35dc0bd9ae18a815f930e9a5e0b5f22757a904d754d261bd31d72db3c051f6608262994966cee294c3e19177f27edad73ba6b10713912494dbf473c6bc6077b8ce85d44eb785feb254dc27b4b57901ab2f1c239010ec95b98bff6582d71cc68410dde4660c1d3e2fda892bac343ee90eaece0d0e4b399997b048ecfd7a3091fcccd46c2028b6c6d92d2dec0aad521f0e66c4b7a1c8b32a227c7514e823fafb8ff1336,
-)
-_PM1_CHECKPOINTS = (500, 1000, 2000, 4000)
+# Pollard p-1 stage-1 checkpoints.  The stage-1 exponent for bound B
+# is prod p**floor(log_p B) over primes p <= B; applying the ratios
+# E(500), E(1000)/E(500), E(2000)/E(1000) in sequence with a gcd check
+# after each one reaches E(2000) while letting solved group members
+# leave the modulus as early as possible.  The ratios are built lazily
+# on first use (a few hundred small multiplications, once).
+_PM1_CHECKPOINTS = (500, 1000, 2000)
+_pm1_ratios = None
 
-# Lazily sieved primes for p-1 stage 2, cached across groups.
-_stage2_primes = None
+
+def _get_pm1_ratios():
+    global _pm1_ratios
+    if _pm1_ratios is None:
+        primes = _primes_upto(_PM1_CHECKPOINTS[-1])
+        ratios = []
+        prev = 1
+        for bound in _PM1_CHECKPOINTS:
+            exponent = 1
+            for p in primes:
+                if p > bound:
+                    break
+                q = p
+                while q * p <= bound:
+                    q *= p
+                exponent *= q
+            ratios.append(exponent // prev)
+            prev = exponent
+        _pm1_ratios = tuple(ratios)
+    return _pm1_ratios
+
+
+# Lazily sieved stage-2 data, cached across groups:
+# (b1, b2) -> (first prime > b1, gaps between consecutive primes).
+_stage2_cache = {}
+
+
+def _stage2_data(b1, b2):
+    key = (b1, b2)
+    data = _stage2_cache.get(key)
+    if data is None:
+        primes = [p for p in _primes_upto(b2) if p > b1]
+        gaps = [primes[i] - primes[i - 1] for i in range(1, len(primes))]
+        data = (primes[0] if primes else None, gaps)
+        _stage2_cache[key] = data
+    return data
+
+
+def _jacobi(a, n):
+    """Jacobi symbol (a / n) for odd positive n."""
+    a %= n
+    result = 1
+    while a:
+        while a % 2 == 0:
+            a //= 2
+            if n % 8 in (3, 5):
+                result = -result
+        a, n = n, a
+        if a % 4 == 3 and n % 4 == 3:
+            result = -result
+        a %= n
+    return result if n == 1 else 0
+
+
+def _strong_lucas(n):
+    """Strong Lucas probable-prime test, Selfridge parameters.
+
+    D is the first of 5, -7, 9, -11, ... with Jacobi(D / n) = -1,
+    P = 1, Q = (1 - D) / 4.  Caller guarantees n is odd, not a
+    perfect square, and already passed strong Miller-Rabin base 2.
+    """
+    d_param = 5
+    while True:
+        j = _jacobi(d_param, n)
+        if j == -1:
+            break
+        if j == 0:
+            return abs(d_param) == n
+        d_param = -(d_param + 2) if d_param > 0 else -(d_param - 2)
+    q_param = (1 - d_param) // 4
+    # n + 1 = d * 2**s with d odd.
+    d = n + 1
+    s = (d & -d).bit_length() - 1
+    d >>= s
+    # Lucas ladder for (U_d, V_d, Q**d) mod n, P = 1, starting at
+    # k = 1: U_1 = 1, V_1 = P = 1.  Halving uses the parity trick
+    # (add n when odd) instead of multiplying by the inverse of 2.
+    u, v, qk = 1, 1, q_param % n
+    for bit in bin(d)[3:]:
+        u, v, qk = u * v % n, (v * v - 2 * qk) % n, qk * qk % n
+        if bit == "1":
+            u_next = u + v
+            if u_next & 1:
+                u_next += n
+            u_next >>= 1
+            if u_next >= n:
+                u_next -= n
+            v_next = (d_param * u + v) % n
+            if v_next & 1:
+                v_next += n
+            v_next >>= 1
+            if v_next >= n:
+                v_next -= n
+            u, v, qk = u_next, v_next, qk * q_param % n
+    if u == 0 or v == 0:
+        return True
+    for _ in range(s - 1):
+        v = (v * v - 2 * qk) % n
+        qk = qk * qk % n
+        if v == 0:
+            return True
+    return False
 
 
 def is_prime(n):
-    """Deterministic Miller-Rabin for n < 2**64.
+    """Exact primality for n < 2**64.
 
     Callers guarantee n is odd and coprime to the small bases (it is
     either coprime to the primorial 47 or has no factor <= 5000); the
     even/small guards keep the function correct standalone anyway.
+    Below 5.6e13 a proven Miller-Rabin base set runs; above it,
+    Baillie-PSW (strong Miller-Rabin base 2 + strong Lucas), which
+    has no counterexample below 2**64.
     """
     if n < 2:
         return False
@@ -134,39 +224,50 @@ def is_prime(n):
     d = n - 1
     s = (d & -d).bit_length() - 1
     d >>= s
-    bases = _MR_BASES_64
-    for limit, tier in _MR_TIERS:
+    for limit, bases in _MR_TIERS:
         if n < limit:
-            bases = tier
-            break
-    for a in bases:
-        if a >= n:
-            a %= n
-            if a == 0:
-                continue
-        x = pow(a, d, n)
-        if x == 1 or x == n - 1:
-            continue
+            for a in bases:
+                if a >= n:
+                    a %= n
+                    if a == 0:
+                        continue
+                x = pow(a, d, n)
+                if x == 1 or x == n - 1:
+                    continue
+                for _ in range(s - 1):
+                    x = (x * x) % n
+                    if x == n - 1:
+                        break
+                else:
+                    return False
+            return True
+    # Baillie-PSW: strong Miller-Rabin base 2 first (composites
+    # almost always die here, before any Lucas work).
+    x = pow(2, d, n)
+    if x != 1 and x != n - 1:
         for _ in range(s - 1):
             x = (x * x) % n
             if x == n - 1:
                 break
         else:
             return False
-    return True
+    r = isqrt(n)
+    if r * r == n:
+        return False
+    return _strong_lucas(n)
 
 
 def _fermat_factor(n):
     """Return a factor of n if its factors lie close together.
 
     The probe length scales with n: for large n a Pollard-Brent run
-    costs tens of milliseconds, so 128 steps (catching factor gaps up
+    costs tens of milliseconds, so 96 steps (catching factor gaps up
     to ~10**6 at n ~ 10**18, like the sample 1000000007*1000000009)
     are negligible; for small n rho is cheap and a long probe would
     dominate, so only a few steps run.
     """
     if n > 10**16:
-        steps = 128
+        steps = 96
     elif n > 10**12:
         steps = 32
     else:
@@ -262,13 +363,12 @@ def _pm1_group(numbers, b1, b2):
     step advances every member at once.  Members p-1 cannot split are
     simply absent from the result and fall through to rho.
     """
-    global _stage2_primes
     found = {}
     remaining = list(numbers)
     modulus = prod(remaining)
     b = 2
     # Stage 1: checkpoint ratios up to b1.
-    for cp, ratio in zip(_PM1_CHECKPOINTS, _PM1_RATIOS):
+    for cp, ratio in zip(_PM1_CHECKPOINTS, _get_pm1_ratios()):
         if cp > b1:
             break
         b = pow(b, ratio, modulus)
@@ -283,72 +383,100 @@ def _pm1_group(numbers, b1, b2):
             # 1 modulo every remaining member: further p-1 work with
             # this base can never split them.
             return found
+    # Drop members the stage-1 base already covers entirely
+    # (b == 1 mod n): p-1 can never split them, and leaving them in
+    # the modulus would make every stage-2 block gcd divisible by n,
+    # triggering a futile replay per block.  They fall through to rho.
+    alive = [n for n in remaining if b % n != 1]
+    if not alive:
+        return found
+    if len(alive) != len(remaining):
+        remaining = alive
+        modulus = prod(remaining)
+        b %= modulus
     if b2 <= b1:
         return found
     # Stage 2: primes ell in (b1, b2]; check b**ell == 1 (mod p) for
-    # a factor p of some member, batching the gcd every 128 primes.
+    # a factor p of some member, batching the gcd every 64 primes.
     # Consecutive primes differ by a small even gap, so b**ell updates
-    # by one multiply with a precomputed gap power.
-    if _stage2_primes is None or _stage2_primes[-1] < b2:
-        _stage2_primes = _primes_upto(b2)
-    primes = _stage2_primes
-    stage2 = primes[bisect_right(primes, b1):bisect_right(primes, b2)]
-    if not stage2:
+    # by one multiply with a precomputed gap power.  Gap powers are
+    # built by repeated multiplication by b**2 (cheaper than a pow()
+    # call per distinct gap), and no per-step values are stored: if
+    # both sides of a member collide inside one block, the block is
+    # replayed from its starting value.
+    first_prime, gaps = _stage2_data(b1, b2)
+    if first_prime is None:
         return found
-    gap_pow = {}
-    for i in range(1, len(stage2)):
-        gap = stage2[i] - stage2[i - 1]
-        if gap not in gap_pow:
-            gap_pow[gap] = pow(b, gap, modulus)
-    bg_list = [gap_pow[stage2[i] - stage2[i - 1]]
-               for i in range(1, len(stage2))]
-    cur = pow(b, stage2[0], modulus)
-    q = cur - 1
-    vals = [cur]
-    idx = 0
-    while idx < len(bg_list):
-        block = bg_list[idx:idx + 127]
-        idx += len(block)
-        for bg in block:
-            cur = cur * bg % modulus
-            vals.append(cur)
+    if not gaps:
+        # A single stage-2 prime: check it directly.
+        g = gcd(pow(b, first_prime, modulus) - 1, modulus)
+        if g > 1:
+            _extract(found, remaining, g)
+        return found
+
+    def gap_powers(base, mod):
+        powers = {}
+        step = base * base % mod
+        current = 2
+        value = step
+        for gap in sorted(set(gaps)):
+            while current < gap:
+                value = value * step % mod
+                current += 2
+            powers[gap] = value
+        return powers
+
+    gap_pow = gap_powers(b, modulus)
+    cur = pow(b, first_prime, modulus)
+    # The first prime itself is checked with the first block.
+    pending_first = cur - 1
+    for start in range(0, len(gaps), 64):
+        block = gaps[start:start + 64]
+        block_start = cur
+        q = pending_first
+        pending_first = 1
+        for gap in block:
+            cur = cur * gap_pow[gap] % modulus
             q = q * (cur - 1) % modulus
         g = gcd(q, modulus)
-        if g > 1:
-            still = []
-            for n in remaining:
-                d = gcd(g, n)
-                if 1 < d < n:
-                    found[n] = d
-                elif d == n:
-                    # Both sides collided inside this block: replay
-                    # it prime by prime to isolate one side.
-                    hit = None
-                    for v in vals:
-                        dd = gcd(v - 1, n)
-                        if 1 < dd < n:
-                            hit = dd
-                            break
-                    if hit is not None:
-                        found[n] = hit
-                    else:
-                        still.append(n)
+        if g == 1:
+            continue
+        still = []
+        for n in remaining:
+            d = gcd(g, n)
+            if 1 < d < n:
+                found[n] = d
+            elif d == n:
+                # Both sides collided inside this block: replay it
+                # prime by prime to isolate one side.
+                replay = block_start
+                hit = None
+                candidates = [replay]
+                for gap in block:
+                    replay = replay * gap_pow[gap] % modulus
+                    candidates.append(replay)
+                for v in candidates:
+                    dd = gcd(v - 1, n)
+                    if 1 < dd < n:
+                        hit = dd
+                        break
+                if hit is not None:
+                    found[n] = hit
                 else:
                     still.append(n)
-            remaining = still
-            if not remaining:
-                return found
-            modulus = prod(remaining)
-            cur %= modulus
-            b %= modulus
-            if all(b % n == 1 for n in remaining):
-                return found
-            # Gap powers were modulo the old modulus; rebuild them.
-            gap_pow = {gap: pow(b, gap, modulus) for gap in gap_pow}
-            bg_list = [gap_pow[stage2[i] - stage2[i - 1]]
-                       for i in range(1, len(stage2))]
-        q = 1
-        vals = []
+            else:
+                still.append(n)
+        # As after stage 1, members with b == 1 (mod n) can never be
+        # split by stage 2 either; drop them to rho instead of
+        # replaying every remaining block against them.
+        remaining = [n for n in still if b % n != 1]
+        if not remaining:
+            return found
+        modulus = prod(remaining)
+        cur %= modulus
+        b %= modulus
+        # Gap powers were modulo the old modulus; rebuild them.
+        gap_pow = gap_powers(b, modulus)
     return found
 
 
@@ -380,13 +508,13 @@ def _pollard_batch(numbers):
         while remaining:
             x = y
             for _ in range(r):
-                y = pow(y, 2, modulus) + 1
+                y = (y * y + 1) % modulus
             k = 0
             while k < r and remaining:
                 ys = y
                 lim = 128 if r - k > 128 else r - k
                 for _ in range(lim):
-                    y = pow(y, 2, modulus) + 1
+                    y = (y * y + 1) % modulus
                     q = q * (x - y) % modulus
                 g = gcd(q, modulus)
                 k += 128
@@ -446,11 +574,11 @@ def _hard_splits(numbers, use_pm1):
     if use_pm1 and numbers:
         bits = numbers[0].bit_length()
         if bits >= 56:
-            b1, b2 = 4000, 100000
-        elif bits >= 48:
             b1, b2 = 2000, 40000
+        elif bits >= 48:
+            b1, b2 = 1000, 20000
         elif bits >= 40:
-            b1, b2 = 1000, 15000
+            b1, b2 = 500, 8000
         else:
             b1 = b2 = 0
         if b1:
@@ -526,8 +654,8 @@ def factor_all(values):
             continue
         if stripped or not known_composite:
             # The cofactor may be prime; if nothing was stripped from
-            # a number Miller-Rabin already rejected, it is the same
-            # composite and needs no second test.
+            # a number the primality proof already rejected, it is the
+            # same composite and needs no second test.
             if is_prime(n):
                 out.append(n)
                 continue
